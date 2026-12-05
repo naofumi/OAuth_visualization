@@ -1,10 +1,22 @@
 version: 2
 updates:
+  # One version-update pull request per ecosystem, majors included.
+  # Security updates stay ungrouped.
   - package-ecosystem: npm
     directory: "/"
     schedule:
       interval: weekly
+    groups:
+      npm:
+        applies-to: version-updates
+        patterns:
+          - "*"
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        applies-to: version-updates
+        patterns:
+          - "*"

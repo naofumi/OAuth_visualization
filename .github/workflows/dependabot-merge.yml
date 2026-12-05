@@ -1,98 +1,115 @@
-name: Merge Dependabot updates
+name: Dependabot auto-merge
+
+# main requires the npm-build check and does not require the branch to be
+# up to date, so native auto-merge waits for that check. Squash is allowed
+# and matches existing history. Settings → General → Allow auto-merge must
+# be enabled, or `gh pr merge --auto` cannot arm a pull request.
 
 on:
-  workflow_run:
-    workflows: [Pull request build]
-    types: [completed]
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: write
+  pull-requests: write
 
 jobs:
-  merge-update:
+  dependabot:
     if: >-
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_repository.id == github.event.repository.id &&
-      github.event.workflow_run.actor.login == 'dependabot[bot]'
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.user.login == 'dependabot[bot]' ||
+      github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: write
-      pull-requests: read
+    concurrency:
+      group: dependabot-auto-merge
+      cancel-in-progress: false
     steps:
-      - name: Merge the tested update and dispatch Pages
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const repository = context.payload.repository;
-            const run = context.payload.workflow_run;
-            const bot = 'dependabot[bot]';
+      - name: Auto-merge Dependabot pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          set -uo pipefail
 
-            if (run.path !== '.github/workflows/pr-build.yml' ||
-                run.head_repository?.id !== repository.id ||
-                run.actor?.login !== bot || !run.head_sha) return;
+          merge_one() {
+            local number="$1"
+            local output method state
+            echo "Arming auto-merge for #$number"
+            if output=$(gh pr merge "$number" --repo "$REPO" --auto --squash 2>&1); then
+              printf '%s\n' "$output"
+              return 0
+            fi
+            printf '%s\n' "$output" >&2
 
-            const npm = run.head_branch?.startsWith('dependabot/npm_and_yarn/');
-            const actions = run.head_branch?.startsWith('dependabot/github_actions/');
-            if (!npm && !actions) return;
+            # Already green: enablePullRequestAutoMerge rejects a clean pull request.
+            if printf '%s\n' "$output" | grep -Eqi 'in clean status|already mergeable'; then
+              echo "#$number is already mergeable; merging now"
+              if output=$(gh pr merge "$number" --repo "$REPO" --squash 2>&1); then
+                printf '%s\n' "$output"
+                return 0
+              fi
+              printf '%s\n' "$output" >&2
+              return 1
+            fi
 
-            const { data: candidates } = await github.rest.pulls.list({
-              owner, repo, state: 'all', head: `${owner}:${run.head_branch}`, base: 'main'
-            });
-            const matchesBuild = pr =>
-              pr.user?.login === bot && pr.user?.type === 'Bot' &&
-              pr.base.ref === 'main' && pr.base.repo?.id === repository.id &&
-              pr.head.repo?.id === repository.id && pr.head.ref === run.head_branch &&
-              pr.head.sha === run.head_sha;
+            method=$(gh pr view "$number" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest.mergeMethod // ""' 2>/dev/null || true)
+            if [ -n "$method" ]; then
+              echo "Auto-merge already enabled for #$number ($method)"
+              return 0
+            fi
+            state=$(gh pr view "$number" --repo "$REPO" --json state --jq '.state' 2>/dev/null || true)
+            if [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ]; then
+              echo "#$number is $state"
+              return 0
+            fi
+            echo "Failed to auto-merge #$number"
+            return 1
+          }
 
-            const candidate = candidates.find(matchesBuild);
-            if (!candidate) return;
-
-            const pull = { owner, repo, pull_number: candidate.number };
-            const { data: pr } = await github.rest.pulls.get(pull);
-            if (!matchesBuild(pr) || pr.draft || pr.commits !== 1) return;
-
-            const { data: commits } = await github.rest.pulls.listCommits(pull);
-            const [commit] = commits;
-            if (commits.length !== 1 || commit.sha !== run.head_sha ||
-                commit.author?.login !== bot || !commit.commit.verification?.verified) return;
-
-            const allowed = npm
-              ? ['package.json', 'package-lock.json']
-              : ['.github/workflows/pr-build.yml', '.github/workflows/deploy.yml',
-                 '.github/workflows/dependabot-merge.yml'];
-            if (pr.changed_files < 1 || pr.changed_files > allowed.length) return;
-            const { data: files } = await github.rest.pulls.listFiles(pull);
-            if (files.length !== pr.changed_files ||
-                files.some(file => file.status !== 'modified' || !allowed.includes(file.filename))) return;
-
-            const { data: { jobs } } = await github.rest.actions.listJobsForWorkflowRunAttempt({
-              owner, repo, run_id: run.id, attempt_number: run.run_attempt
-            });
-            const builds = jobs.filter(job => job.name === 'npm-build');
-            if (builds.length !== 1 || builds[0].conclusion !== 'success') return;
-
-            if (pr.state === 'open') {
-              const { data: { workflow_runs: [latest] } } = await github.rest.actions.listWorkflowRuns({
-                owner, repo, workflow_id: run.workflow_id, event: 'pull_request',
-                branch: run.head_branch, head_sha: run.head_sha, per_page: 1
-              });
-              if (latest?.id !== run.id || latest.run_attempt !== run.run_attempt ||
-                  latest.conclusion !== 'success') return;
-
-              // GitHub still enforces the branch rules, and this SHA prevents a head-change race.
-              const { data: merge } = await github.rest.pulls.merge({
-                ...pull, sha: run.head_sha, merge_method: 'squash'
-              });
-              if (!merge.merged) throw new Error(merge.message);
-              core.info(`Merged Dependabot update #${pr.number} as ${merge.sha}.`);
-            } else if (!pr.merged || pr.merged_by?.login !== 'github-actions[bot]') {
-              return;
+          failed=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ "$PR_AUTHOR" != "dependabot[bot]" ] && [ "$ACTOR" != "dependabot[bot]" ]; then
+              echo "Not a Dependabot pull request"
+              exit 0
+            fi
+            if [ "$PR_BASE" != "main" ]; then
+              echo "Base is $PR_BASE, not main"
+              exit 0
+            fi
+            if [ "$PR_DRAFT" = "true" ]; then
+              echo "Skipping draft #$PR_NUMBER"
+              exit 0
+            fi
+            merge_one "$PR_NUMBER" || failed=1
+          else
+            list=$(gh pr list \
+              --repo "$REPO" \
+              --base main \
+              --state open \
+              --author "app/dependabot" \
+              --limit 100 \
+              --json number,isDraft \
+              --jq '.[] | select(.isDraft | not) | .number') || {
+              echo "Could not list Dependabot pull requests"
+              exit 1
             }
-
-            // The built-in token's merge does not trigger push workflows. Dispatch Pages explicitly.
-            await github.rest.actions.createWorkflowDispatch({
-              owner, repo, workflow_id: 'deploy.yml', ref: 'main'
-            });
-            core.info('Dispatched GitHub Pages deployment.');
+            if [ -z "$list" ]; then
+              echo "No open Dependabot pull requests"
+              exit 0
+            fi
+            while IFS= read -r number; do
+              [ -z "$number" ] && continue
+              merge_one "$number" || failed=1
+            done <<< "$list"
+          fi
+          exit "$failed"
