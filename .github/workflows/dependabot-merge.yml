@@ -4,6 +4,9 @@ name: Dependabot auto-merge
 # up to date, so native auto-merge waits for that check. Squash is allowed
 # and matches existing history. Settings → General → Allow auto-merge must
 # be enabled, or `gh pr merge --auto` cannot arm a pull request.
+#
+# These merges do not emit push, so they do not start Pages. pages-catchup.yml
+# dispatches that deploy when main is not the last successfully deployed SHA.
 
 on:
   pull_request:
