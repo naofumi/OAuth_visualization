@@ -1,0 +1,39 @@
+name: Redeploy Pages after a silent merge
+
+# Native auto-merge, and any other merge made with GITHUB_TOKEN, does not
+# emit push, so the Pages workflow never starts. This schedule is not caused
+# by that merge. It compares main with the last successful Pages run and
+# dispatches deploy.yml only when they differ. workflow_dispatch from
+# GITHUB_TOKEN is allowed to start that deploy.
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch Pages when main is not deployed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          main_sha="$GITHUB_SHA"
+          active=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/deploy.yml/runs?branch=main&per_page=10" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"${main_sha}\" and .status != \"completed\")] | length")
+          if [ "$active" != "0" ]; then
+            echo "Pages deploy already running for $main_sha"
+            exit 0
+          fi
+          deployed=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/deploy.yml/runs?branch=main&status=success&per_page=1" \
+            --jq ".workflow_runs[0].head_sha // \"\"")
+          if [ "$deployed" = "$main_sha" ]; then
+            echo "Pages already deployed $main_sha"
+            exit 0
+          fi
+          echo "Dispatching Pages for $main_sha (last success: ${deployed:-none})"
+          gh workflow run deploy.yml --ref main
